@@ -3,9 +3,9 @@ import os
 import re
 from datetime import datetime
 
-path = r"C:\Users\andre\OneDrive\Desktop"
+path = r"C:\Users\andre\Downloads"
 source_file = 'messages' + '.csv'
-branch = 'Mineralwasser'
+branch = 'Rüstung'
 ########################################################################################################################
 # Vorbereitung:
 #1. Thunderbird öffnen → Menü → Erweiterungen/Add‑on und Themes
@@ -38,7 +38,46 @@ def extract_text(element):
 # 554 5.4.12 – „Recipient address rejected: Access denied“ Das heißt: Die Nachricht konnte nicht zugestellt werden,
 # weil der Server den Empfänger nicht akzeptiert hat.
 
+# Ablehnung durch Spam-Filter/Mail-Gateway: kein Beleg für eine technisch fehlerhafte Adresse -> 'spam_filter'
+# statt 'invalid_mail'. Weitere Formulierungen hier ergänzen (Groß-/Kleinschreibung egal).
+SPAM_FILTER_PATTERN = re.compile(
+    r'access\s+denied'                                   # "Recipient address rejected: Access denied"
+    r'|anti[\s_-]?spam'                                  # Anti-Spam, AntiSpam, Antispam
+    r'|mail[\s._-]*protection[\s._-]*outlook[\s._-]*com'  # mail.protection.outlook.com, mailprotection.outlook.com
+    r'|spam[\s_-]?(?:filter|proxy|block|rl\.com)'        # Spam-Filter, nospamproxy, spamrl.com
+    r'|(?:classified|detected|rejected|blocked|identified)\s+as\s+spam'
+    r'|(?:denied|rejected|blocked)\s+by\s+policy', re.IGNORECASE)
+
+# Empfänger existiert laut Fehlermeldung nicht -> immer 'invalid_mail', auch wenn ein Filterbegriff im Text steht.
+UNKNOWN_RECIPIENT_PATTERN = re.compile(
+    r'(?<![\d.])5\.1\.(?:0|1|2|3|10)(?![\d.]*\d)|user\s+(?:is\s+)?unknown|unknown\s+(?:user|recipient)|recipient\s*not\s*found'
+    r'|no\s+such\s+(?:user|recipient|mailbox)|undeliverable\s+address|invalid\s+(?:recipient|mailbox)'
+    r'|account\s+that\s+you\s+tried\s+to\s+reach\s+does\s+not\s+exist', re.IGNORECASE)
+
+# Unzustellbarkeitsmeldungen ohne 550-Code, die sonst als Autoreply durchgehen würden
+NONDELIVERY_PATTERN = re.compile(r'delivery\s+has\s+failed|unknown\s+recipient|unbekann?n?ter\s+empfänger', re.IGNORECASE)
+
+# Ab hier folgen nur noch die mitgeschickten technischen Kopfzeilen der Originalmail (z. B. X-MS-Exchange-AntiSpam).
+# Sie sagen nichts über den Grund der Ablehnung aus und werden nicht ausgewertet.
+HEADER_START = re.compile(
+    r'Original message headers|Ursprüngliche Nachrichtenköpfe|Return-Path:|ARC-Seal:|DKIM-Signature:|Received:'
+    r'|X-MS-Exchange|Authentication-Results', re.IGNORECASE)
+
+def get_diagnosis(mail):
+    text = ' '.join(str(extract_text(e) or '') for e in mail)
+    header = HEADER_START.search(text)
+    return text[:header.start()] if header and header.start() > 100 else text
+
+def refine_mail_type(mail, mail_type):
+    diagnosis = get_diagnosis(mail)
+    if mail_type != 'invalid_mail':
+        return 'invalid_mail' if NONDELIVERY_PATTERN.search(diagnosis) else mail_type
+    if UNKNOWN_RECIPIENT_PATTERN.search(diagnosis):
+        return 'invalid_mail'
+    return 'spam_filter' if SPAM_FILTER_PATTERN.search(diagnosis) else 'invalid_mail'
+
 def identify_mail(mail):
+    # Mögliche Werte: invalid_mail, spam_filter, autoreply, other
     mail_type = 'other'
     autoreply_keys = ['Automatische Antwort', 'Autoreply', 'AUTOREPLY', 'autoreply', 'Anfrage', 'Re: ', 'Abwesenheitsnotiz',
                       'Out of Office', 'Eingangsbestätigung', 'bin im Urlaub', 'Ticket', 'Anliegen bearbeiten',
@@ -57,7 +96,7 @@ def identify_mail(mail):
             mail_type = 'invalid_mail'
         if any(k in e for k in autoreply_keys) and not any(b in e for b in bounce_keys):
             mail_type = 'autoreply'
-    return mail_type
+    return refine_mail_type(mail, mail_type)
 
 def mail_to_list(temp_list, m_a):
     to_replace = ['mailto:', '(', ')', ':550', 'to:', '<', '>', ':', '...', '"']
